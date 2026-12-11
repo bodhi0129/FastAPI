@@ -1,17 +1,13 @@
-import re
-from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from dao import reports_dao
+from dao.employees_dao import period
 from database import get_db
 
 reports_router = APIRouter()
 
-MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
-MIN_YEAR = 1900
-MAX_YEAR = 2999
 HUNDRED = Decimal("100")
 
 MONTH_DESC = "统计月份，yyyy-MM，缺省为当月"
@@ -21,24 +17,11 @@ def cents_to_yuan(cents) -> float:
     return float((Decimal(cents or 0) / HUNDRED).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP))
 
 
-def check_month(month: str) -> str:
-
-    if not MONTH_RE.match(month) or not (MIN_YEAR <= int(month[:4]) <= MAX_YEAR):
-        raise HTTPException(status_code=422, detail="月份格式错误，应为 yyyy-MM")
-    return month
-
-
-def resolve_month(month: Optional[str]) -> str:
-    if month is None:
-        return date.today().strftime("%Y-%m")
-    return check_month(month)
-
-
 @reports_router.get("/overview")
 def overview(month: Optional[str] = Query(None, description=MONTH_DESC),
              department_id: Optional[int] = Query(None, description="部门 id，可选；不传则统计所有部门"),
              db: Session = Depends(get_db)):
-    month = resolve_month(month)
+    month = period.resolve_month(month)
 
     headcount, department_count, salary_cents, anomaly_employees = reports_dao.overview(db, month, department_id)
 
@@ -58,12 +41,12 @@ def overview(month: Optional[str] = Query(None, description=MONTH_DESC),
 
 @reports_router.get("/department-headcount")
 def department_headcount(
-        month: Optional[str] = Query(None),
+        month: Optional[str] = Query(None, description="统计月份 yyyy-MM；不传按当前在职统计"),
         department_id: Optional[int] = Query(None, description="部门 id，可选；不传则统计所有部门"),
         db: Session = Depends(get_db)):
 
     if month is not None:
-        check_month(month)
+        month = period.check_month(month)
 
     items = reports_dao.department_headcount(db, month, department_id)
     return {"code": 200,
@@ -82,7 +65,7 @@ def department_headcount(
 def salary_by_department(month: Optional[str] = Query(None, description=MONTH_DESC),
                          department_id: Optional[int] = Query(None, description="部门 id，可选；不传则统计所有部门"),
                          db: Session = Depends(get_db)):
-    month = resolve_month(month)
+    month = period.resolve_month(month)
 
     rows = reports_dao.salary_by_department(db, month, department_id)
     items = []
@@ -111,12 +94,12 @@ def salary_by_department(month: Optional[str] = Query(None, description=MONTH_DE
 
 @reports_router.get("/attendance-anomalies")
 def attendance_anomalies(department_id: Optional[int] = Query(None),
-                         month: str = Query(..., description="月份，yyyy-MM，必填"),
+                         month: Optional[str] = Query(None, description=MONTH_DESC),
                          page: int = 1,
                          page_size: int = 20,
                          db: Session = Depends(get_db)
                          ):
-    check_month(month)
+    month = period.resolve_month(month)
     if page < 1 or page_size < 1 or page_size > 100:
         raise HTTPException(status_code=422, detail="分页参数非法")
 
@@ -155,10 +138,10 @@ def attendance_anomalies(department_id: Optional[int] = Query(None),
 
 @reports_router.get("/attendance-monthly")
 def attendance_monthly(department_id: Optional[int] = Query(None),
-                       month: str = Query(..., description="月份，yyyy-MM，必填"),
+                       month: Optional[str] = Query(None, description=MONTH_DESC),
                        db: Session = Depends(get_db)
                        ):
-    check_month(month)
+    month = period.resolve_month(month)
 
     rows = reports_dao.attendance_monthly(db, department_id, month)
 
@@ -206,5 +189,48 @@ def attendance_monthly(department_id: Optional[int] = Query(None),
                      "anomaly_count": anomaly_count,
                      "anomaly_rate": round(anomaly_count / total_records, 4) if total_records else 0.0,
                      "items": items
+                     }
+            }
+
+
+@reports_router.get("/resigned-summary")
+def resigned_summary(month: Optional[str] = Query(None, description="离职月份 yyyy-MM；不传查全部离职人员"),
+                     role_id: Optional[int] = Query(None, description="角色 id，可选；不传查所有角色"),
+                     department_id: Optional[int] = Query(None, description="部门 id，可选；不传查所有部门"),
+                     db: Session = Depends(get_db)):
+    """离职人员数量，按角色和部门汇总。"""
+    month = period.check_month(month) if month is not None else None
+
+    data = reports_dao.resigned_summary(db, month, role_id, department_id)
+    data.update({"month": month, "role_id": role_id, "department_id": department_id})
+    return {"code": 200,
+            "message": "操作成功",
+            "data": data
+            }
+
+
+@reports_router.get("/resigned-list")
+def resigned_list(month: Optional[str] = Query(None, description="离职月份 yyyy-MM；不传查全部离职人员"),
+                  role_id: Optional[int] = Query(None, description="角色 id，可选；不传查所有角色"),
+                  department_id: Optional[int] = Query(None, description="部门 id，可选；不传查所有部门"),
+                  page: int = 1,
+                  page_size: int = 20,
+                  db: Session = Depends(get_db)):
+    """离职人员清单，含离职时的在职年限。"""
+    if page < 1 or page_size < 1 or page_size > 100:
+        raise HTTPException(status_code=422, detail="分页参数非法")
+
+    month = period.check_month(month) if month is not None else None
+
+    items, total = reports_dao.resigned_list(db, month, role_id, department_id, page, page_size)
+    return {"code": 200,
+            "message": "操作成功",
+            "data": {"month": month,
+                     "role_id": role_id,
+                     "department_id": department_id,
+                     "items": items,
+                     "total": total,
+                     "page": page,
+                     "page_size": page_size
                      }
             }

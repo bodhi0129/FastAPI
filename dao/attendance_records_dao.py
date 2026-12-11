@@ -1,9 +1,14 @@
 from fastapi import HTTPException
+from sqlalchemy import and_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from dao.employees_dao import period, soft_delete
+from logger import get_logger
 from model.attendance_records_model import AttendanceRecords
 from model.departments_model import Departments
 from model.employees_model import Employees
+
+logger = get_logger(__name__)
 
 VALID_STATUS = ("正常", "迟到", "缺勤")
 
@@ -18,7 +23,10 @@ def record_to_dict(row):
 
 
 def get_employee(db: Session, emp_code: str):
-    return db.query(Employees).filter(Employees.emp_code == emp_code).first()
+    return (db.query(Employees)
+            .filter(Employees.emp_code == emp_code, soft_delete.in_use(Employees))
+            .first()
+            )
 
 
 def get_department_name(db: Session, dept_id: int):
@@ -46,22 +54,30 @@ def create_attendance(db: Session, emp_code: str, dept_id: int, record_date, sta
         db.commit()
     except IntegrityError:
         db.rollback()
+        logger.warning("录入考勤失败（当日重复）：emp_code=%s date=%s", emp_code, record_date)
         raise HTTPException(status_code=409, detail="该员工当日已有记录") from None
     except Exception:
         db.rollback()
+        logger.exception("录入考勤失败：emp_code=%s date=%s", emp_code, record_date)
         raise
     db.refresh(row)
+    logger.info("录入考勤成功：recode_id=%s emp_code=%s date=%s status=%s",
+                row.recode_id, emp_code, record_date, status)
     return row
 
 
 def query_attendance(db: Session, 
                      emp_code=None, 
                      department_id=None, 
+                     month: str = None,
                      date_from=None,
                      date_to=None, 
                      status=None, 
                      page: int = 1, 
                      page_size: int = 20):
+    month = period.resolve_month(month)
+    month_start, month_end = period.month_range(month)
+
     query = (db.query(AttendanceRecords.recode_id.label("id"),
                       AttendanceRecords.emp_code.label("emp_code"),
                       Employees.emp_name.label("emp_name"),
@@ -70,8 +86,11 @@ def query_attendance(db: Session,
                       AttendanceRecords.record_date.label("record_date"),
                       AttendanceRecords.record_statu.label("record_statu")
                       )
-             .join(Employees, Employees.emp_code == AttendanceRecords.emp_code)
+             .join(Employees, and_(Employees.emp_code == AttendanceRecords.emp_code,
+                                   period.employee_active_in_month(month)))
              .outerjoin(Departments, Departments.dept_id == AttendanceRecords.dept_id)
+             .filter(AttendanceRecords.record_date >= month_start,
+                     AttendanceRecords.record_date < month_end)
              )
 
     if emp_code is not None:
@@ -108,16 +127,21 @@ def update_status(db: Session, row: AttendanceRecords, status: str):
         db.commit()
     except Exception:
         db.rollback()
+        logger.exception("更正考勤失败：recode_id=%s", row.recode_id)
         raise
     db.refresh(row)
+    logger.info("更正考勤成功：recode_id=%s status=%s", row.recode_id, status)
     return row
 
 
 def delete_attendance(db: Session, row: AttendanceRecords):
+    recode_id = row.recode_id
     try:
         db.delete(row)
         db.commit()
     except Exception:
         db.rollback()
+        logger.exception("删除考勤失败：recode_id=%s", recode_id)
         raise
+    logger.info("删除考勤成功：recode_id=%s", recode_id)
     return row

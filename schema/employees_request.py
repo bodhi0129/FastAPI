@@ -8,8 +8,8 @@ class EmployeeCreate(BaseModel):
     position: Optional[str] = Field(default='', max_length=50)
     department_id: int = Field(...)
     role_id: int = Field(...)
-    emp_status: Optional[str] = Field(default="Y", max_length=1,
-                                      description="在职状态：Y 在职，N 离职，默认 Y")
+    emp_status: Optional[str] = Field(default="在职", max_length=10,
+                                      description="是否在职：在职 / 离职，默认在职")
 
 
 class EmployeeUpdate(BaseModel):
@@ -17,5 +17,5 @@ class EmployeeUpdate(BaseModel):
     position: Optional[str] = Field(default=None, max_length=50)
     department_id: Optional[int] = Field(default=None)
     role_id: Optional[int] = Field(default=None)
-    emp_status: Optional[str] = Field(default=None, max_length=1,
-                                      description="在职状态：Y 在职，N 离职")
+    emp_status: Optional[str] = Field(default=None, max_length=10,
+                                      description="是否在职：在职 / 离职")
