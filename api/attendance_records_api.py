@@ -1,8 +1,9 @@
 from datetime import date
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from dao import attendance_records_dao
+from dao.employees_dao import period
 from database import get_db
 from schema.attendance_records_request import AttendanceCreate, AttendanceUpdate
 
@@ -50,6 +51,7 @@ def create_attendance(data: AttendanceCreate, db: Session = Depends(get_db)):
 @attend_router.get('')
 def query_attendance(emp_code: Optional[str] = None,
                      department_id: Optional[int] = None,
+                     month: Optional[str] = Query(None, description="月份 yyyy-MM，默认当月"),
                      date_from: Optional[date] = None,
                      date_to: Optional[date] = None,
                      status: Optional[str] = None,
@@ -60,6 +62,8 @@ def query_attendance(emp_code: Optional[str] = None,
     if page < 1 or page_size < 1 or page_size > 100:
         raise HTTPException(status_code=422, detail="分页参数非法")
 
+    month = period.resolve_month(month)
+
     if status is not None:
         check_status(status)
 
@@ -69,6 +73,7 @@ def query_attendance(emp_code: Optional[str] = None,
     items, total = attendance_records_dao.query_attendance(db,
                                                            emp_code=emp_code,
                                                            department_id=department_id,
+                                                           month=month,
                                                            date_from=date_from,
                                                            date_to=date_to,
                                                            status=status,
@@ -78,21 +83,31 @@ def query_attendance(emp_code: Optional[str] = None,
 
     return {'code': 200,
             'message': '操作成功',
-            'data': {'items': items, 'total': total, 'page': page, 'page_size': page_size}}
+            'data': {'items': items, 'total': total, 'month': month,
+                     'page': page, 'page_size': page_size}}
 
 
 @attend_router.get('/{recode_id}')
-def get_attendance(recode_id: int, db: Session = Depends(get_db)):
+def get_attendance(recode_id: int,
+                   month: Optional[str] = Query(None, description="月份 yyyy-MM；传月份时校验记录是否属于该月"),
+                   db: Session = Depends(get_db)):
     row = attendance_records_dao.get_attendance(db, recode_id)
 
     if row is None:
         raise HTTPException(status_code=404, detail="考勤记录不存在")
+
+    if month is not None:
+        month = period.check_month(month)
+        month_start, month_end = period.month_range(month)
+        if not (month_start <= row.record_date < month_end):
+            raise HTTPException(status_code=404, detail="该考勤记录不在指定月份")
 
     employee = attendance_records_dao.get_employee(db, row.emp_code)
 
     data = record_to_dict(row)
     data['employee_name'] = employee.emp_name if employee else None
     data['department_name'] = attendance_records_dao.get_department_name(db, row.dept_id)
+    data['month'] = month
     return {'code': 200, 'message': '操作成功', 'data': data}
 
 

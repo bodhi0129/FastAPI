@@ -1,13 +1,17 @@
-from sqlalchemy import Column, DateTime, Integer, String, text
+from sqlalchemy import Column, DateTime, Index, Integer, String, text
 from database import Base
 
 
 class Departments(Base):
-    __tablename__ = 'departments'
+    __tablename__ = "departments"
+    __table_args__ = (
+        Index("idx_departments_name", "dept_name"),
+        Index("idx_departments_del_flag", "del_flag"),
+    )
 
-    dept_id = Column(Integer, primary_key=True, autoincrement=True, comment="部门ID")
-    dept_name = Column(String(100), nullable=False, comment="部门名称")
+    dept_id = Column(Integer, primary_key=True, autoincrement=True)
+    dept_name = Column(String(100), nullable=False)
+    del_flag = Column(String(5), nullable=False, default="N", server_default="N")
     create_time = Column(DateTime, nullable=False,
-                         server_default=text('CURRENT_TIMESTAMP'),
-                         comment="创建时间")
-    delete_time = Column(DateTime, nullable=True, default=None, comment="删除时间，空表示未删除")
+                         server_default=text("CURRENT_TIMESTAMP"))
+    delete_time = Column(DateTime, nullable=True, default=None)

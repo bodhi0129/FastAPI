@@ -1,18 +1,28 @@
-from sqlalchemy import func
+from sqlalchemy import and_, func
 from sqlalchemy.orm import Session
 
+from dao.employees_dao import period, soft_delete
+from logger import get_logger
 from model.departments_model import Departments
 from model.employees_model import Employees
 from model.salaries_model import Salaries
 
+logger = get_logger(__name__)
+
 
 def get_employee(db: Session, emp_code: str):
-    """员工以 employees_model.Employees 为准（主键是 emp_id，按 emp_code 唯一键查询）。"""
-    return db.query(Employees).filter(Employees.emp_code == emp_code).first()
+    """员工以 employees_model.Employees 为准（按 emp_code 查询，排除软更新产生的历史版本行）。"""
+    return (db.query(Employees)
+            .filter(Employees.emp_code == emp_code, soft_delete.in_use(Employees))
+            .first())
 
 
 def get_sal_by_id(db: Session, sal_id: int):
     return db.query(Salaries).filter(Salaries.sal_id == sal_id).first()
+
+
+def last_salary_month(db: Session, emp_code: str):
+    return db.query(func.max(Salaries.sal_month)).filter(Salaries.emp_code == emp_code).scalar()
 
 
 def get_sal_by_emp_month(db: Session, emp_code: str, sal_month: str):
@@ -25,9 +35,16 @@ def create_sal(db: Session, emp_code: str, dept_id: int, sal_month: str, amount_
     """amount_cents 为整数分。"""
     sal = Salaries(emp_code=emp_code, dept_id=dept_id, sal_month=sal_month,
                    amount=amount_cents)
-    db.add(sal)
-    db.commit()
+    try:
+        db.add(sal)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("录入薪资失败：emp_code=%s month=%s", emp_code, sal_month)
+        raise
     db.refresh(sal)
+    logger.info("录入薪资成功：sal_id=%s emp_code=%s month=%s amount=%s",
+                sal.sal_id, emp_code, sal_month, amount_cents)
     return sal
 
 
@@ -48,10 +65,12 @@ def get_sals_by_emp_month(db: Session, emp_code: str, sal_month: str):
 
 def query_salaries(db: Session, emp_code=None, department_id=None, month=None,
                    min_cents=None, max_cents=None, page: int = 1, page_size: int = 20):
-    """薪资明细查询：按工号、部门、月份、金额区间组合筛选。
+    """薪资明细查询：按月份（缺省当月）、工号、部门、金额区间组合筛选。
 
-    返回 (total, total_cents, rows)；total_cents 只统计命中记录。
+    只返回“该月在职”员工的薪资记录，返回 (total, total_cents, rows)。
     """
+    month = period.resolve_month(month)
+
     q = (db.query(
             Salaries.sal_id.label('id'),
             Employees.emp_id.label('employee_id'),
@@ -62,15 +81,15 @@ def query_salaries(db: Session, emp_code=None, department_id=None, month=None,
             Salaries.sal_month.label('sal_month'),
             Salaries.amount.label('amount_cents'),
          )
-         .join(Employees, Employees.emp_code == Salaries.emp_code)
-         .outerjoin(Departments, Departments.dept_id == Salaries.dept_id))
+         .join(Employees, and_(Employees.emp_code == Salaries.emp_code,
+                               period.employee_active_in_month(month)))
+         .outerjoin(Departments, Departments.dept_id == Salaries.dept_id)
+         .filter(Salaries.sal_month == month))
 
     if emp_code is not None:
         q = q.filter(Salaries.emp_code == emp_code)
     if department_id is not None:
         q = q.filter(Salaries.dept_id == department_id)
-    if month is not None:
-        q = q.filter(Salaries.sal_month == month)
     if min_cents is not None:
         q = q.filter(Salaries.amount >= min_cents)
     if max_cents is not None:
@@ -82,12 +101,17 @@ def query_salaries(db: Session, emp_code=None, department_id=None, month=None,
     return total, int(total_cents or 0), rows
 
 
-def summary_by_department(db: Session, month: str, department_id=None):
+def summary_by_department(db: Session, month: str = None, department_id=None):
+    """某月各部门薪资汇总，只统计该月在岗员工。"""
+    month = period.resolve_month(month)
+
     q = (db.query(Salaries.dept_id.label('dept_id'),
                   Departments.dept_name.label('dept_name'),
                   func.count(func.distinct(Salaries.emp_code)).label('headcount'),
                   func.coalesce(func.sum(Salaries.amount), 0).label('total_cents')
                   )
+         .join(Employees, and_(Employees.emp_code == Salaries.emp_code,
+                               period.employee_active_in_month(month)))
          .outerjoin(Departments, Departments.dept_id == Salaries.dept_id)
          .filter(Salaries.sal_month == month)
          )
@@ -102,11 +126,24 @@ def summary_by_department(db: Session, month: str, department_id=None):
 
 def update_amount(db: Session, sal: Salaries, amount_cents: int) -> Salaries:
     sal.amount = amount_cents
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("更正薪资失败：sal_id=%s", sal.sal_id)
+        raise
     db.refresh(sal)
+    logger.info("更正薪资成功：sal_id=%s amount=%s", sal.sal_id, amount_cents)
     return sal
 
 
 def delete_sal(db: Session, sal: Salaries):
-    db.delete(sal)
-    db.commit()
+    sal_id = sal.sal_id
+    try:
+        db.delete(sal)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("删除薪资失败：sal_id=%s", sal_id)
+        raise
+    logger.info("删除薪资成功：sal_id=%s", sal_id)

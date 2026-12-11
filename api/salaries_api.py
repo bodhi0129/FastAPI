@@ -1,15 +1,14 @@
-import re
-from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.exc import IntegrityError
 from dao import salaries_dao
+from dao.employees_dao import period
 from database import get_db
 from schema import salaries_request
 
 salaries_router = APIRouter()
 
-MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 HUNDRED = Decimal("100")
 
 
@@ -30,14 +29,9 @@ def sal_to_dict(sal):
             }
 
 
-def check_month(month: str) -> None:
-    if not MONTH_RE.match(month):
-        raise HTTPException(status_code=422, detail="月份格式错误，应为 yyyy-MM")
-
-
 @salaries_router.post("")
 def create_sal(data: salaries_request.SalCreate, db=Depends(get_db)):
-    check_month(data.month)
+    period.check_month(data.month)
 
     if data.amount < 0:
         raise HTTPException(status_code=422, detail="金额不能为负数")
@@ -64,10 +58,10 @@ def create_sal(data: salaries_request.SalCreate, db=Depends(get_db)):
 
 
 @salaries_router.get("/summary")
-def salaries_summary(month: str = None, department_id: int = None, db=Depends(get_db)):
-    if month is None:
-        month = date.today().strftime("%Y-%m")
-    check_month(month)
+def salaries_summary(month: Optional[str] = Query(None, description="月份 yyyy-MM，默认当月"),
+                     department_id: Optional[int] = None,
+                     db=Depends(get_db)):
+    month = period.resolve_month(month)
 
     rows = salaries_dao.summary_by_department(db, month, department_id)
     items = [{"department_id": r.dept_id,
@@ -87,19 +81,18 @@ def salaries_summary(month: str = None, department_id: int = None, db=Depends(ge
 
 
 @salaries_router.get("")
-def list_salaries(emp_code: str = None,
-                  department_id: int = None,
-                  month: str = None,
-                  min_amount: Decimal = None,
-                  max_amount: Decimal = None,
+def list_salaries(emp_code: Optional[str] = None,
+                  department_id: Optional[int] = None,
+                  month: Optional[str] = Query(None, description="月份 yyyy-MM，默认当月"),
+                  min_amount: Optional[Decimal] = None,
+                  max_amount: Optional[Decimal] = None,
                   page: int = 1,
                   page_size: int = 20,
                   db=Depends(get_db)):
 
     if page < 1 or page_size < 1 or page_size > 100:
         raise HTTPException(status_code=422, detail="分页参数非法")
-    if month is not None:
-        check_month(month)
+    month = period.resolve_month(month)
     if (min_amount is not None and min_amount < 0) or (max_amount is not None and max_amount < 0):
         raise HTTPException(status_code=422, detail="金额不能为负数")
     if min_amount is not None and max_amount is not None and min_amount > max_amount:
@@ -132,6 +125,7 @@ def list_salaries(emp_code: str = None,
     return {"code": 200,
             "message": "操作成功",
             "data": {"items": items,
+                     "month": month,
                      "total_amount": cents_to_yuan(total_cents),
                      "total": total,
                      "page": page,
@@ -142,11 +136,12 @@ def list_salaries(emp_code: str = None,
 
 @salaries_router.patch("/{emp_code}")
 def correct_sal(emp_code: str, data: salaries_request.SalUpdate,
-                month: str = None, db=Depends(get_db)):
+                month: Optional[str] = Query(None, description="月份 yyyy-MM，不传取最新一条记录"),
+                db=Depends(get_db)):
     if data.amount < 0:
         raise HTTPException(status_code=422, detail="金额不能为负数")
     if month is not None:
-        check_month(month)
+        period.check_month(month)
 
     sal = salaries_dao.get_latest_sal(db, emp_code, month)
     if sal is None:
@@ -157,8 +152,8 @@ def correct_sal(emp_code: str, data: salaries_request.SalUpdate,
 
 
 @salaries_router.delete("/{emp_code}")
-def delete_sal(emp_code: str, month: str, db=Depends(get_db)):
-    check_month(month)
+def delete_sal(emp_code: str, month: str = Query(..., description="月份 yyyy-MM"), db=Depends(get_db)):
+    period.check_month(month)
 
     sals = salaries_dao.get_sals_by_emp_month(db, emp_code, month)
     if not sals:
